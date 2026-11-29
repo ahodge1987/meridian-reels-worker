@@ -206,6 +206,9 @@ def esc(text: str) -> str:
 
 
 MAX_TEXT_W = 1080 * 0.88  # keep every overlay line inside the frame with a side margin
+POINTS_START = 4.2  # seconds: when the numbered points begin (the hook is on screen before this)
+POINT_STEP = 1.9    # seconds between points (compressed if the usable clip is shorter)
+MIN_POINTS_CLIP = 11.0  # a points Reel needs this much continuous footage to stay readable
 
 
 def fit_size(text: str, font: Path, size: int, max_w: float = MAX_TEXT_W) -> int:
@@ -225,32 +228,52 @@ def overlay_filter(job: dict, workdir: Path, end: float) -> str:
     House rules: no background boxes (legibility comes from outline + shadow
     only), and only smooth fades in and out.
     """
+    fade_out_start = end - 0.75
+    points = [p for p in (job.get("overlay_points") or []) if p and p.strip()][:5]
+    # (file, text, font, size, y, kind, fade-in start, fade-out start, x expression)
     lines = [
-        ("t1.txt", job["overlay_title"].upper(), EXTRABOLD, 104, 300, "title"),
-        ("t2.txt", job["overlay_subtitle"].upper(), SEMIBOLD, 54, 430, "title"),
-        ("t3.txt", job["overlay_hook_1"], SEMIBOLD, 52, 540, "hook"),
+        ("t1.txt", job["overlay_title"].upper(), EXTRABOLD, 104, 300, "title", 0.5, fade_out_start, None),
+        ("t2.txt", job["overlay_subtitle"].upper(), SEMIBOLD, 54, 430, "title", 0.5, fade_out_start, None),
     ]
-    if job.get("overlay_hook_2"):
-        lines.append(("t4.txt", job["overlay_hook_2"], SEMIBOLD, 52, 610, "hook"))
-    fade_out_start, fade_out_end = end - 0.75, end - 0.25
+    if points:
+        # Points format (Tongariro structure): the hook carries the one rule with its number,
+        # then the five numbered points build up one by one and stay on screen to the end.
+        hook_out = POINTS_START - 0.6
+        lines.append(("t3.txt", job["overlay_hook_1"], SEMIBOLD, 52, 540, "hook", 0.9, hook_out, None))
+        if job.get("overlay_hook_2"):
+            lines.append(("t4.txt", job["overlay_hook_2"], SEMIBOLD, 52, 610, "hook", 0.9, hook_out, None))
+        step = min(POINT_STEP, (end - 1.6 - POINTS_START) / len(points))
+        for i, p in enumerate(points):
+            text = p.strip()
+            if not text[:1].isdigit():
+                text = f"{i + 1}. {text}"
+            lines.append((f"p{i}.txt", text, SEMIBOLD, 50, 560 + i * 112, "point",
+                          round(POINTS_START + i * step, 2), fade_out_start, "90"))
+    else:
+        lines.append(("t3.txt", job["overlay_hook_1"], SEMIBOLD, 52, 540, "hook", 0.9, fade_out_start, None))
+        if job.get("overlay_hook_2"):
+            lines.append(("t4.txt", job["overlay_hook_2"], SEMIBOLD, 52, 610, "hook", 0.9, fade_out_start, None))
 
-    def alpha(start: float) -> str:
+    def alpha(start: float, out: float) -> str:
+        out_end = out + 0.5
         return (
             f"if(lt(t\\,{start})\\,0\\,if(lt(t\\,{start + 0.5})\\,(t-{start})/0.5\\,"
-            f"if(lt(t\\,{fade_out_start})\\,1\\,if(lt(t\\,{fade_out_end})\\,({fade_out_end}-t)/0.5\\,0))))"
+            f"if(lt(t\\,{out})\\,1\\,if(lt(t\\,{out_end})\\,({out_end}-t)/0.5\\,0))))"
         )
 
+    # All numbered points share one size (the largest at which every point fits).
+    point_size = min((fit_size(esc(t), f, s, 1080 - 2 * 90) for _, t, f, s, _, k, *_ in lines if k == "point"),
+                     default=None)
     parts = []
-    for fname, text, font, size, y, kind in lines:
+    for fname, text, font, size, y, kind, start, out, x in lines:
         text = esc(text)
-        size = fit_size(text, font, size)
+        size = point_size if kind == "point" else fit_size(text, font, size)
         (workdir / fname).write_text(text, encoding="utf-8")
         border = "borderw=3:bordercolor=black@0.85:shadowx=5:shadowy=5" if kind == "title" and size > 60 else \
                  "borderw=2:bordercolor=black@0.6:shadowx=4:shadowy=4"
-        start = 0.5 if kind == "title" else 0.9
         parts.append(
             f"drawtext=fontfile={font}:textfile={workdir / fname}:fontsize={size}:fontcolor=white:"
-            f"{border}:shadowcolor=black@0.7:x=(w-text_w)/2:y={y}:alpha='{alpha(start)}'"
+            f"{border}:shadowcolor=black@0.7:x={x or '(w-text_w)/2'}:y={y}:alpha='{alpha(start, out)}'"
         )
     # Source (1080p or 720p) -> 1080x1920 with high-quality scaling, then text on top (text renders at full resolution).
     return "scale=1080:1920:flags=lanczos," + ",".join(parts)
@@ -272,6 +295,8 @@ def render(job: dict) -> None:
         notes = [f"source {dur:.2f}s"] + ([f"trimmed model-added cut at {cut:.2f}s"] if cut else [])
         if end < 8:
             raise RuntimeError(f"usable continuous footage only {end:.1f}s (cut at {cut})")
+        if job.get("overlay_points") and end < MIN_POINTS_CLIP:
+            raise RuntimeError(f"usable continuous footage only {end:.1f}s; a 5-point Reel needs {MIN_POINTS_CLIP:.0f}s")
 
         final = work / "final.mp4"
         vf = overlay_filter(job, work, end)
@@ -329,6 +354,9 @@ def vision_qc(strip: Path, job: dict) -> dict:
         "does not look like real footage of the destination. Overlay text should read: "
         f"'{job['overlay_title']}', '{job['overlay_subtitle']}', '{job['overlay_hook_1']}'"
         + (f", '{job['overlay_hook_2']}'" if job.get("overlay_hook_2") else "")
+        + (", then numbered points: " + " | ".join(f"'{p}'" for p in job["overlay_points"])
+           + " (the points build up one by one, so early frames show fewer of them)"
+           if job.get("overlay_points") else "")
         + '. Reply with JSON only: {"verdict":"pass"|"fail","notes":"<one sentence>"}'
     )
     r = requests.post(

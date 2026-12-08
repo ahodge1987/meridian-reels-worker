@@ -4,8 +4,12 @@ Runs on a schedule (GitHub Actions, every 15 minutes). Each run advances every
 open job in public.reel_jobs (Supabase) by one step:
 
   queued      -> submit text-to-video to Runway (Kling 3.0 Pro by default)  -> generating
-  generating  -> poll; on success download, trim any model-added hard cut,
-                 burn in overlays, loudness-normalise, upload to Supabase   -> ready
+  generating  -> poll; on success download (and keep a copy of the raw clip),
+                 trim any model-added hard cut, burn in overlays (title,
+                 subtitle, hooks and the numbered overlay_points),
+                 loudness-normalise, upload to Supabase                     -> ready
+  rendering   -> (manual re-render request, or a crashed render) render again
+                 from the stored raw clip, no new generation                -> ready
                  (or rejected if automated frame QC fails; on a provider
                  failure: retry once, then failed)
 
@@ -232,6 +236,15 @@ def overlay_filter(job: dict, workdir: Path, end: float) -> str:
     ]
     if job.get("overlay_hook_2"):
         lines.append(("t4.txt", job["overlay_hook_2"], SEMIBOLD, 52, 610, "hook"))
+    # Numbered points ("1." to "5.") build up one by one below the hook and stay
+    # on screen until the end, so the last few seconds show the full list.
+    points = [p.strip() for p in (job.get("overlay_points") or []) if p and p.strip()]
+    if points:
+        first = min(3.0, end * 0.2)
+        step = min(1.6, max(0.6, (end * 0.65 - first) / max(len(points) - 1, 1)))
+        top = 720 if job.get("overlay_hook_2") else 660
+        for i, p in enumerate(points):
+            lines.append((f"p{i}.txt", f"{i + 1}. {p}", SEMIBOLD, 46, top + i * 84, ("point", first + i * step)))
     fade_out_start, fade_out_end = end - 0.75, end - 0.25
 
     def alpha(start: float) -> str:
@@ -247,7 +260,10 @@ def overlay_filter(job: dict, workdir: Path, end: float) -> str:
         (workdir / fname).write_text(text, encoding="utf-8")
         border = "borderw=3:bordercolor=black@0.85:shadowx=5:shadowy=5" if kind == "title" and size > 60 else \
                  "borderw=2:bordercolor=black@0.6:shadowx=4:shadowy=4"
-        start = 0.5 if kind == "title" else 0.9
+        if isinstance(kind, tuple):  # ("point", start time)
+            kind, start = kind
+        else:
+            start = 0.5 if kind == "title" else 0.9
         parts.append(
             f"drawtext=fontfile={font}:textfile={workdir / fname}:fontsize={size}:fontcolor=white:"
             f"{border}:shadowcolor=black@0.7:x=(w-text_w)/2:y={y}:alpha='{alpha(start)}'"
@@ -265,6 +281,14 @@ def render(job: dict) -> None:
             with open(raw, "wb") as fh:
                 for chunk in r.iter_content(1 << 20):
                     fh.write(chunk)
+
+        # Keep our own copy of the raw footage: Runway's output links expire within days,
+        # and a stored copy lets a job be re-rendered (set status back to 'rendering')
+        # without paying to generate the footage again.
+        if not job["raw_url"].startswith(SUPABASE_URL):
+            day0 = job.get("publish_on") or time.strftime("%Y-%m-%d", time.gmtime())
+            kept = upload(raw, f"reels/raw/{day0}-{job['article_slug']}-{job['id'][:8]}.mp4", "video/mp4")
+            update(job["id"], raw_url=kept)
 
         dur = probe_duration(raw)
         cut = first_hard_cut(raw)
@@ -329,6 +353,8 @@ def vision_qc(strip: Path, job: dict) -> dict:
         "does not look like real footage of the destination. Overlay text should read: "
         f"'{job['overlay_title']}', '{job['overlay_subtitle']}', '{job['overlay_hook_1']}'"
         + (f", '{job['overlay_hook_2']}'" if job.get("overlay_hook_2") else "")
+        + "".join(f", '{i + 1}. {p}'" for i, p in enumerate(job.get("overlay_points") or []))
+        + " (the numbered points appear one by one, so early frames show fewer of them)"
         + '. Reply with JSON only: {"verdict":"pass"|"fail","notes":"<one sentence>"}'
     )
     r = requests.post(
@@ -355,6 +381,17 @@ def vision_qc(strip: Path, job: dict) -> dict:
 # ---------------------------------------------------------------- main
 def main() -> int:
     errors = 0
+    # A job sitting in 'rendering' at the start of a run is either a render that crashed
+    # or a manual re-render request: render it again from its stored raw footage.
+    for job in jobs("rendering"):
+        if not job.get("raw_url"):
+            continue
+        try:
+            render(job)
+        except Exception as e:  # noqa: BLE001
+            errors += 1
+            update(job["id"], status="failed", error=f"re-render: {str(e)[:880]}")
+            log(f"{job['id']}: re-render error {e}")
     for job in jobs("generating"):
         try:
             poll(job)

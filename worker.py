@@ -287,8 +287,14 @@ def render(job: dict) -> None:
         # without paying to generate the footage again.
         if not job["raw_url"].startswith(SUPABASE_URL):
             day0 = job.get("publish_on") or time.strftime("%Y-%m-%d", time.gmtime())
-            kept = upload(raw, f"reels/raw/{day0}-{job['article_slug']}-{job['id'][:8]}.mp4", "video/mp4")
-            update(job["id"], raw_url=kept)
+            try:
+                kept = upload(raw, f"reels/raw/{day0}-{job['article_slug']}-{job['id'][:8]}.mp4", "video/mp4")
+                update(job["id"], raw_url=kept)
+            except requests.HTTPError as e:
+                # Keeping a copy is a convenience, not a requirement: a refused upload (for
+                # example a raw clip over the bucket's size limit) must not fail the Reel.
+                body = e.response.text[:300] if e.response is not None else ""
+                log(f"{job['id']}: raw copy not kept ({raw.stat().st_size / 1e6:.1f} MB): {e} {body}")
 
         dur = probe_duration(raw)
         cut = first_hard_cut(raw)
